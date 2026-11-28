@@ -1,0 +1,247 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CIT LMS private storage, public media delivery, and video processing role.
+Parameters:
+  EnableCloudFront:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable after AWS verifies the account for CloudFront access.
+Conditions:
+  UseCloudFront: !Equals [!Ref EnableCloudFront, 'true']
+Resources:
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - http://localhost:3000
+              - http://localhost:3001
+              - http://127.0.0.1:3000
+              - http://127.0.0.1:3001
+            AllowedMethods: [GET, HEAD, PUT]
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag, Accept-Ranges, Content-Range, Content-Length]
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+  MediaOriginAccess:
+    Condition: UseCloudFront
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-${AWS::Region}-media'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  MediaCachePolicy:
+    Condition: UseCloudFront
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${AWS::StackName}-${AWS::Region}-media'
+        DefaultTTL: 3600
+        MinTTL: 0
+        MaxTTL: 86400
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          CookiesConfig:
+            CookieBehavior: none
+          HeadersConfig:
+            HeaderBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+  MediaResponseHeaders:
+    Condition: UseCloudFront
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-${AWS::Region}-media'
+        CorsConfig:
+          AccessControlAllowCredentials: false
+          AccessControlAllowHeaders:
+            Items: ['*']
+          AccessControlAllowMethods:
+            Items: [GET, HEAD]
+          AccessControlAllowOrigins:
+            Items: ['*']
+          AccessControlExposeHeaders:
+            Items: [Accept-Ranges, Content-Range, Content-Length, ETag]
+          OriginOverride: true
+  MediaDistribution:
+    Condition: UseCloudFront
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${AWS::StackName} course images and video'
+        Enabled: true
+        IPV6Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: private-s3
+            DomainName: !GetAtt MediaBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt MediaOriginAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: private-s3
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: !Ref MediaCachePolicy
+          ResponseHeadersPolicyId: !Ref MediaResponseHeaders
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ErrorCachingMinTTL: 0
+  MediaBucketPolicy:
+    Condition: UseCloudFront
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudFrontReadsMedia
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource:
+              - !Sub '${MediaBucket.Arn}/courses/*/thumbnail-*'
+              - !Sub '${MediaBucket.Arn}/courses/*/preview-video-*'
+              - !Sub '${MediaBucket.Arn}/courses/*/video-*'
+              - !Sub '${MediaBucket.Arn}/courses/*/lesson-*'
+              - !Sub '${MediaBucket.Arn}/courses/*/hls/*'
+              - !Sub '${MediaBucket.Arn}/courses/*/quiz-images/*'
+              - !Sub '${MediaBucket.Arn}/courses/*/quiz/*'
+              - !Sub '${MediaBucket.Arn}/courses/*/certificate/template-*'
+              - !Sub '${MediaBucket.Arn}/courses/*/certificate/signature-*'
+              - !Sub '${MediaBucket.Arn}/profile/*/avatar-*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${MediaDistribution}'
+          - Sid: KeepResourcesAndIssuedCertificatesPrivate
+            Effect: Deny
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource:
+              - !Sub '${MediaBucket.Arn}/courses/*/resources/*'
+              - !Sub '${MediaBucket.Arn}/courses/*/certificate/certificate-*'
+              - !Sub '${MediaBucket.Arn}/profile/*/certificate-*'
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt MediaBucket.Arn
+              - !Sub '${MediaBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  VideoProcessingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: mediaconvert.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LMSBucketVideoProcessing
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket]
+                Resource: !GetAtt MediaBucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${MediaBucket.Arn}/courses/*'
+  ApplicationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LMSApplicationStorageAndVideo
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket]
+                Resource: !GetAtt MediaBucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${MediaBucket.Arn}/*'
+              - Effect: Allow
+                Action: [mediaconvert:CreateJob, mediaconvert:GetJob]
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt VideoProcessingRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: mediaconvert.amazonaws.com
+  ApplicationIdentity:
+    Type: AWS::IAM::User
+    Properties:
+      Policies:
+        - PolicyName: AssumeLMSApplicationRole
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt ApplicationRole.Arn
+Outputs:
+  BucketName:
+    Value: !Ref MediaBucket
+  CloudFrontDomain:
+    Condition: UseCloudFront
+    Value: !GetAtt MediaDistribution.DomainName
+  DistributionId:
+    Condition: UseCloudFront
+    Value: !Ref MediaDistribution
+  MediaConvertRoleArn:
+    Value: !GetAtt VideoProcessingRole.Arn
+  ApplicationRoleArn:
+    Value: !GetAtt ApplicationRole.Arn
+  ApplicationIdentityName:
+    Value: !Ref ApplicationIdentity
